@@ -29,10 +29,11 @@ hl.config({
 -- reading RAWs over a network mount blocks in FUSE for seconds at a time and
 -- gets flagged constantly, which hijacks the session mid-transfer for an app
 -- that isn't actually hung. Raised rather than disabled (misc.enable_anr_dialog
--- = false) so genuinely wedged apps still get caught.
+-- = false) so genuinely wedged apps still get caught. Hyprland 0.57 caps it
+-- at 20, so this is the maximum.
 hl.config({
   misc = {
-    anr_missed_pings = 30,
+    anr_missed_pings = 20, -- 0.57 caps this at 20
   },
 })
 
