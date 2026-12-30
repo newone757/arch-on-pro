@@ -42,9 +42,15 @@ for arg in "$@"; do
   esac
 done
 [[ -n $dest ]] || { echo "usage: reinstall-backup [--dry-run] [--no-system] DEST" >&2; exit 2; }
+if ((EUID == 0)); then
+  echo "Run this as yourself, not with sudo: it backs up your home folder, uses your SSH key, and asks for sudo itself when it needs it." >&2
+  exit 1
+fi
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m!!\033[0m %s\n' "$*" >&2; }
+# Never stop without saying where: set -e alone exits silently.
+trap 'rc=$?; warn "stopped: line $LINENO ($BASH_COMMAND) exited with $rc"' ERR
 
 # Left out of home.tar.zst, relative to $HOME. tar matches each pattern
 # anywhere below the anchor, so "*Cache*" under a browser profile drops Cache,
@@ -166,9 +172,13 @@ for kind in themes plugins; do
     if [[ -d $d/.git ]]; then echo "$n $(git -C "$d" remote get-url origin 2>/dev/null)"; else echo "$n local"; fi
   done >"$m/$kind-origins.txt"
 done
-find "$HOME" -maxdepth 4 -name .git -type d \
-  -not -path '*/.cache/*' -not -path '*/.local/share/*' -not -path '*/.config/omarchy/*' \
-  -not -path '*/.rustup/*' -not -path '*/.pub-cache/*' -not -path '*/go/*' -not -path '*/Desktop-VM-Drop/*' 2>/dev/null |
+# -xdev keeps find off network mounts (~/Desktop-VM-Drop is sshfs and fails
+# whenever the desktop is off), and a failed search must not stop the backup.
+{ find "$HOME" -xdev -maxdepth 4 \
+    \( -path "$HOME/.cache" -o -path "$HOME/.local/share" -o -path "$HOME/.config/omarchy" \
+    -o -path "$HOME/.rustup" -o -path "$HOME/.pub-cache" -o -path "$HOME/go" \
+    -o -path "$HOME/Desktop-VM-Drop" -o -path "$HOME/Import-Staging" \) -prune \
+    -o -name .git -type d -print 2>/dev/null || true; } |
   while read -r g; do
     r=$(dirname "$g")
     dirty=$(git -C "$r" status --porcelain 2>/dev/null | wc -l)
