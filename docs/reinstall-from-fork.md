@@ -113,24 +113,36 @@ The full lists are in the backup's `manifest/` (`pacman-explicit.txt`,
 
 ## 4. Back up
 
-Plug in an external drive (exFAT, ext4 or btrfs; not FAT32). Then:
+The backup goes to node804 (Unraid, `root@10.0.1.10`, the `backups` share).
+It's about 4.8 GB before compression: settings, keys and app data, plus
+`Projects`, `Pictures`, `Wallpapers`, `Documents` and `Work`. Videos,
+Downloads, `card-rescue`, `Applications` and `~/go` are left out on purpose.
 
 ```bash
-bin/reinstall-backup --dry-run /run/media/$USER/DRIVE   # sizes, checks
-bin/reinstall-backup /run/media/$USER/DRIVE             # the backup, asks for sudo once
+bin/reinstall-backup --dry-run root@10.0.1.10:/mnt/user/backups   # sizes, checks
+bin/reinstall-backup root@10.0.1.10:/mnt/user/backups             # the backup, asks for sudo once
 ```
 
-It writes `home.tar.zst`, `system.tar.zst`, `manifest/` and `SHA256SUMS`, tests
-the archives, and warns about repos with work that exists only on this Mac.
-**Before going further, list the archive from another machine** (or from
-macOS) so you know it can be read:
+It also takes a local folder (an external drive, not FAT32) instead.
+
+It writes `mbp-reinstall-<date>/` with `home.tar.zst`, `system.tar.zst`,
+`manifest/` and `SHA256SUMS`. node804 checks the checksums and the archives
+itself, and the script warns about repos with work that exists only on this
+Mac. To look inside from node804:
 
 ```bash
-tar --zstd -tf home.tar.zst | grep -E 'id_ed25519|bindings.lua'
+zstd -dc home.tar.zst | tar -tf - | grep -E 'id_ed25519|bindings.lua'
 ```
 
-The archives hold your SSH key, browser logins and Wi-Fi passwords. Keep the
-drive safe and wipe it when the restore is done.
+The archives hold your SSH key, browser logins and Wi-Fi passwords. The
+folder is readable by root only on node804, but if the `backups` share is
+exported over SMB, check who can reach it. Delete the folder when the restore
+is done.
+
+On the new install, fetch it with
+`scp -r root@10.0.1.10:/mnt/user/backups/mbp-reinstall-<date> ~/`. That needs
+SSH access to node804, so restore `~/.ssh` from the archive first or log in
+with node804's root password once.
 
 ## 5. Remove and install (in macOS)
 
@@ -150,9 +162,13 @@ Follow the manual's advice: bring settings back a piece at a time; don't copy
 
 ### 6.1 Get the backup and the repo
 
+Your SSH key is inside the backup, so the first fetch logs in to node804
+with its root password:
+
 ```bash
 mkdir -p ~/restore && cd ~/restore
-tar --zstd -xpf /run/media/$USER/DRIVE/mbp-backup-*/home.tar.zst   # unpacks into ~/restore, not ~
+scp -r root@10.0.1.10:/mnt/user/backups/mbp-reinstall-<date> .
+tar --zstd -xpf mbp-reinstall-*/home.tar.zst   # unpacks into ~/restore, not ~
 ```
 
 Then copy things into `~` from `~/restore` as you go.
