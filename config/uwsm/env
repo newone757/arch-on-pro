@@ -1,0 +1,10 @@
+# Make Flatpak-exported .desktop files visible to the launcher.
+# uwsm sources this before starting the compositor.
+for _fp_share in "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share" /var/lib/flatpak/exports/share; do
+    case ":${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
+        *":$_fp_share:"*) ;;
+        *) XDG_DATA_DIRS="$_fp_share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
+done
+unset _fp_share
+export XDG_DATA_DIRS

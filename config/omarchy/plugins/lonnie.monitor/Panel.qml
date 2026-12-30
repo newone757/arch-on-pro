@@ -1,4 +1,4 @@
-import QtQuick
+import QtQuick 6.11  // 6.12 adds a QtQuick Color type that shadows qs.Commons Color
 import QtQuick.Controls
 import Quickshell
 import Quickshell.Io

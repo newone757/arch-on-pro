@@ -1,0 +1,205 @@
+#!/bin/bash
+# reinstall-backup — back up this Mac before removing the Omarchy Mac fork
+# install and reinstalling with the official Omarchy for Apple Silicon.
+#
+#   reinstall-backup /run/media/$USER/DRIVE            # full backup
+#   reinstall-backup --dry-run /run/media/$USER/DRIVE  # sizes and checks only
+#   reinstall-backup --no-system /run/media/$USER/DRIVE  # skip the sudo part
+#
+# Writes DEST/mbp-backup-YYYYMMDD-HHMM/:
+#   home.tar.zst     your home folder, minus caches and things that reinstall
+#                    themselves (toolchains, browser caches, FEX rootfs ...)
+#   system.tar.zst   custom /etc files, Wi-Fi passwords, boot options (sudo)
+#   manifest/        package lists, enabled services, theme and plugin
+#                    origins, git status of every repo, Docker contents
+#   SHA256SUMS       checksums of the archives
+#
+# tar keeps permissions and ownership, so SSH keys come back as 0600 whatever
+# filesystem the drive uses. FAT32 is refused (4 GB file limit).
+#
+# The archives hold SSH keys, browser profiles with saved logins, and Wi-Fi
+# passwords. Use a drive you trust, ideally an encrypted one, and wipe it once
+# the new install is restored.
+#
+# See docs/reinstall-from-fork.md for the full procedure and the restore plan.
+set -euo pipefail
+
+dry_run=0
+with_system=1
+dest=""
+for arg in "$@"; do
+  case $arg in
+    --dry-run) dry_run=1 ;;
+    --no-system) with_system=0 ;;
+    -h | --help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) dest=$arg ;;
+  esac
+done
+[[ -n $dest ]] || { echo "usage: reinstall-backup [--dry-run] [--no-system] DEST_DIR" >&2; exit 2; }
+[[ -d $dest ]] || { echo "$dest is not a directory (is the drive mounted?)" >&2; exit 1; }
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m!!\033[0m %s\n' "$*" >&2; }
+
+# --- checks: the destination must be off the internal disk ------------------
+src_dev=$(findmnt -no SOURCE --target "$dest" | sed 's/\[.*//')
+fstype=$(findmnt -no FSTYPE --target "$dest")
+disk=$(lsblk -no PKNAME "$src_dev" 2>/dev/null | head -1 || true)
+root_disk=$(lsblk -no PKNAME "$(findmnt -no SOURCE / | sed 's/\[.*//')" | head -1)
+if [[ -n $disk && $disk == "$root_disk" ]]; then
+  echo "$dest is on the internal disk ($disk). The reinstall erases it: use an external drive." >&2
+  exit 1
+fi
+if [[ $fstype == vfat ]]; then
+  echo "$dest is FAT32, which can't hold files over 4 GB. Use exFAT, ext4 or btrfs." >&2
+  exit 1
+fi
+
+# Paths under $HOME left out of home.tar.zst. Each either reinstalls itself or
+# is a cache. tar matches these anywhere below the anchor, so "*Cache*" under a
+# browser profile drops Cache, Code Cache, GPUCache and the Service Worker
+# CacheStorage, but keeps Cookies, Login Data, Bookmarks and extensions.
+excludes=(
+  ./.cache
+  ./.rustup                         # rustup reinstalls toolchains
+  ./.cargo/registry ./.cargo/git    # crate downloads
+  ./go/pkg                          # Go module cache
+  ./.npm ./.pub-cache ./.dart-tool  # package caches
+  ./.local/share/mise/installs      # mise reinstalls from ~/.config/mise/config.toml
+  ./.local/share/mise/downloads
+  ./.local/share/fex-emu            # x86 rootfs for FEX; re-fetched with FEXRootFSFetcher
+  ./.local/share/Trash
+  ./.local/share/nvim/lazy          # LazyVim re-downloads plugins
+  ./.local/share/nvim/mason
+  './.config/BraveSoftware/*Cache*'
+  './.config/chromium/*Cache*'
+  './.config/Claude/*Cache*'
+  './.config/Claude/vm_bundles'
+  node_modules
+  __pycache__
+)
+
+home_bytes=$(du -sb "$HOME" 2>/dev/null | cut -f1)
+skip_bytes=0
+for e in ./.cache ./.rustup ./.cargo/registry ./go/pkg ./.npm ./.pub-cache ./.local/share/mise/installs ./.local/share/fex-emu ./.local/share/nvim/lazy; do
+  [[ -e $HOME/${e#./} ]] && skip_bytes=$((skip_bytes + $(du -sb "$HOME/${e#./}" | cut -f1)))
+done
+est=$((home_bytes - skip_bytes))
+free=$(df -B1 --output=avail "$dest" | tail -1 | tr -d ' ')
+say "Destination: $dest ($fstype, $(numfmt --to=iec "$free") free)"
+say "Home: about $(numfmt --to=iec "$est") to back up before compression (caches excluded)"
+if ((free < est)); then
+  warn "The drive may be too small. Compression usually saves 20-40% on documents, little on photos and video."
+fi
+
+if ((dry_run)); then
+  say "Biggest folders that will be included:"
+  (cd "$HOME" && du -sh --exclude=.cache --exclude=.rustup --exclude=.npm --exclude=.pub-cache --exclude=fex-emu -- * .[!.]* 2>/dev/null | sort -h | tail -12)
+  say "Dry run: nothing written."
+  exit 0
+fi
+
+out=$dest/mbp-backup-$(date +%Y%m%d-%H%M)
+mkdir -p "$out/manifest"
+chmod 700 "$out"
+m=$out/manifest
+
+# --- manifest: what to reinstall and re-check --------------------------------
+say "Writing manifest"
+pacman -Qqe >"$m/pacman-explicit.txt"
+pacman -Qqm >"$m/pacman-foreign-aur.txt"
+pacman -Q >"$m/pacman-all-versions.txt"
+flatpak list --app --columns=application 2>/dev/null >"$m/flatpak.txt" || true
+cp /etc/pacman.conf "$m/pacman.conf"
+systemctl list-unit-files --state=enabled --no-legend >"$m/units-system-enabled.txt" || true
+systemctl --user list-unit-files --state=enabled --no-legend >"$m/units-user-enabled.txt" || true
+cat /proc/cmdline >"$m/kernel-cmdline.txt"
+grep -E '^GRUB_CMDLINE' /etc/default/grub >>"$m/kernel-cmdline.txt" 2>/dev/null || true
+nmcli -t -f NAME,TYPE connection show >"$m/network-connections.txt" 2>/dev/null || true
+mise ls --current 2>/dev/null >"$m/mise-tools.txt" || true
+cp ~/.local/state/omarchy/current/theme.name "$m/current-theme.txt" 2>/dev/null || true
+
+for t in ~/.config/omarchy/themes/*/; do
+  n=$(basename "$t")
+  if [[ -d $t/.git ]]; then echo "$n $(git -C "$t" remote get-url origin 2>/dev/null)"; else echo "$n local"; fi
+done >"$m/theme-origins.txt"
+for p in ~/.config/omarchy/plugins/*/; do
+  n=$(basename "$p")
+  if [[ -d $p/.git ]]; then echo "$n $(git -C "$p" remote get-url origin 2>/dev/null)"; else echo "$n local"; fi
+done >"$m/plugin-origins.txt"
+
+# Every git repo in the home folder, and whether it has work only on this Mac.
+find "$HOME" -maxdepth 4 -name .git -type d \
+  -not -path '*/.cache/*' -not -path '*/.local/share/*' -not -path '*/.config/omarchy/*' \
+  -not -path '*/.rustup/*' -not -path '*/.pub-cache/*' -not -path '*/go/pkg/*' 2>/dev/null |
+  while read -r g; do
+    r=$(dirname "$g")
+    dirty=$(git -C "$r" status --porcelain 2>/dev/null | wc -l)
+    ahead=$(git -C "$r" rev-list --count '@{u}..HEAD' 2>/dev/null || echo "no-upstream")
+    echo "$r uncommitted=$dirty unpushed=$ahead"
+  done >"$m/git-repos.txt"
+if grep -vE 'uncommitted=0 unpushed=0$' "$m/git-repos.txt" >/dev/null; then
+  warn "Repos with work that exists only on this Mac (it is in the backup, but consider pushing):"
+  grep -vE 'uncommitted=0 unpushed=0$' "$m/git-repos.txt" | sed 's/^/     /' >&2
+fi
+
+# --- system part (sudo) -------------------------------------------------------
+if ((with_system)); then
+  say "System files (asks for your password once)"
+  sudo -v
+  sys_paths=(
+    /etc/NetworkManager/system-connections   # Wi-Fi networks and passwords
+    /etc/default/grub /etc/fstab /etc/pacman.conf
+    /etc/udev/rules.d /etc/udev/macsmc-battery.conf
+    /etc/modprobe.d /etc/modules-load.d /etc/mkinitcpio.conf.d /etc/sysctl.d
+    /etc/pacman.d/hooks /etc/asahi-audio /etc/brave
+    /etc/systemd/system/titdb.service.d
+    /etc/ssh/sshd_config /etc/ssh/sshd_config.d
+    /var/lib/tailscale/tailscaled.state      # optional: lets Tailscale skip re-login
+  )
+  existing=()
+  for p in "${sys_paths[@]}"; do sudo test -e "$p" && existing+=("$p"); done
+  sudo tar --zstd -cpf "$out/system.tar.zst" "${existing[@]}" 2>/dev/null
+  sudo chown "$USER:" "$out/system.tar.zst"
+  chmod 600 "$out/system.tar.zst"
+  {
+    echo "# docker images"; sudo docker image ls 2>&1
+    echo; echo "# docker volumes"; sudo docker volume ls 2>&1
+    echo; echo "# /var/lib/docker size"; sudo du -sh /var/lib/docker 2>&1
+  } >"$m/docker.txt" || true
+else
+  say "Skipping system files (--no-system)"
+fi
+
+# --- home -----------------------------------------------------------------------
+say "Archiving home folder. This takes a while; progress is the file count every 10k files."
+exclude_args=()
+for e in "${excludes[@]}"; do exclude_args+=(--exclude="$e"); done
+tar --zstd -cpf "$out/home.tar.zst" -C "$HOME" "${exclude_args[@]}" \
+  --checkpoint=10000 --checkpoint-action='echo=  %u files' \
+  --warning=no-file-changed --warning=no-file-removed --warning=no-file-ignored \
+  . || {
+    rc=$?
+    # tar exits 1 when a file changed while it was read (a browser writing its
+    # profile, say). The archive is still complete; anything else is fatal.
+    ((rc == 1)) || { warn "tar failed ($rc)"; exit $rc; }
+  }
+chmod 600 "$out/home.tar.zst"
+
+# --- verify -----------------------------------------------------------------------
+say "Verifying archives"
+(cd "$out" && sha256sum ./*.tar.zst >SHA256SUMS)
+for a in "$out"/*.tar.zst; do
+  zstd -tq "$a" || { warn "$a failed its integrity check"; exit 1; }
+done
+tar --zstd -tf "$out/home.tar.zst" >"$m/home-contents.txt"
+count=$(wc -l <"$m/home-contents.txt")
+for must in ./.ssh/id_ed25519 ./.config/hypr/bindings.lua ./Wallpapers/ ./Projects/; do
+  grep -qxF "$must" "$m/home-contents.txt" || warn "expected $must in the archive, not found"
+done
+
+say "Done: $out"
+du -sh "$out"/*.tar.zst
+echo "    $count entries in home.tar.zst"
+echo "    Next: check you can list it from another machine, then follow docs/reinstall-from-fork.md"

@@ -4,6 +4,8 @@ Arch Linux dotfiles for MacBook Pro (Apple Silicon), running [Omarchy](https://o
 
 Starting from scratch? See [docs/armarchy-m1-install-guide.md](docs/armarchy-m1-install-guide.md) for getting Arch onto Apple Silicon in the first place.
 
+Moving to the official Omarchy for Apple Silicon? See [docs/reinstall-from-fork.md](docs/reinstall-from-fork.md): what to back up, `bin/reinstall-backup`, and the restore order.
+
 ---
 
 ## What's here
